@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-Reversible fixes for eNSP window dragging and clipboard release.
+Reversible fixes for eNSP window dragging, clipboard release, and USG boot wait.
 .DESCRIPTION
 Check is read-only. Apply and Restore validate full file hashes, preserve a
 verified original backup, use an exclusive handle, and verify every write.
@@ -13,6 +13,8 @@ verified original backup, use an exclusive handle, and verify every write.
 .\Repair-eNSP.ps1 -Mode Apply -Fix Clipboard -EnspPath 'E:\Huawei\eNSP'
 .EXAMPLE
 .\Repair-eNSP.ps1 -Mode Restore -Fix Clipboard
+.EXAMPLE
+.\Repair-eNSP.ps1 -Mode Apply -Fix USGBootWait
 .NOTES
 Copyright (c) 2026 Kayro (jeoor). MIT License.
 Window-drag analysis reference: https://cmxz.top/2541/
@@ -21,7 +23,7 @@ Window-drag analysis reference: https://cmxz.top/2541/
 param(
     [ValidateSet('Check', 'Apply', 'Restore')]
     [string]$Mode = 'Check',
-    [ValidateSet('All', 'VisualEffects', 'Clipboard')]
+    [ValidateSet('All', 'VisualEffects', 'Clipboard', 'USGBootWait')]
     [string]$Fix = 'All',
     [string]$EnspPath,
     [switch]$NoElevation,
@@ -51,6 +53,33 @@ $definitions = @(
         Context=[byte[]](0x0F,0x84,0xB6,0,0,0)
     }
 )
+$pluginOriginalHash = 'a71b488ed31c038aae39863d47f253de8c7c46c2881f52d7868a83809defa14a'
+$pluginPatchedHash = 'c1d410348503a0920c6e00705d9ab7bc54e83e1d1b0538f15001006688551164'
+$pluginStateTable = @{
+    $pluginOriginalHash = 'Original'
+    $pluginPatchedHash = 'Patched'
+}
+$pluginExpectedLength = 393216
+$pluginPatchOffset = 0x620F
+$pluginMarkerOffset = 0x61B8
+$pluginMarkerBytes = [byte[]](0x74, 0x55)
+$pluginOriginalBytes = [byte[]](
+    0xFF, 0x15, 0x10, 0x15, 0x04, 0x10,
+    0x8B, 0x15, 0xAC, 0x70, 0x05, 0x10,
+    0x50,
+    0x68, 0x68, 0x63, 0x04, 0x10,
+    0x52,
+    0xB9, 0x01, 0x00, 0x00, 0x00,
+    0xE8, 0x84, 0xA9, 0x00
+)
+$pluginPatchedBytes = [byte[]](
+    0xFF, 0x15, 0x10, 0x15, 0x04, 0x10,
+    0x3D, 0x4C, 0x27, 0x00, 0x00,
+    0x74, 0x8E,
+    0xC7, 0x46, 0x08, 0x01, 0x00, 0x00, 0x00,
+    0x88, 0x5E, 0x04,
+    0xE9, 0xF3, 0x00, 0x00, 0x00
+)
 
 function Get-BytesHash([byte[]]$Data) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -66,6 +95,14 @@ function Read-LockedBytes([IO.FileStream]$Stream) {
         $Stream.CopyTo($memory)
         return ,$memory.ToArray()
     } finally { $memory.Dispose() }
+}
+
+function Test-ExpectedBytes([byte[]]$Bytes, [int]$Offset, [byte[]]$Expected) {
+    if ($Bytes.Length -lt ($Offset + $Expected.Length)) { return $false }
+    for ($index = 0; $index -lt $Expected.Length; $index++) {
+        if ($Bytes[$Offset + $index] -ne $Expected[$index]) { return $false }
+    }
+    return $true
 }
 
 
@@ -145,6 +182,14 @@ function Resolve-EnspExecutable([string]$RequestedPath) {
     throw '未找到受支持的 eNSP 客户端，请用 -EnspPath 指定程序或安装目录。'
 }
 
+function Resolve-UsgPlugin([string]$ClientTarget) {
+    $candidate = Join-Path (Split-Path -Parent $ClientTarget) 'plugin\ngfw\NGFW_Plugin.dll'
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        return [IO.Path]::GetFullPath($candidate)
+    }
+    return $null
+}
+
 function Get-BackupLocation([string]$Target) {
     $machine = [Environment]::MachineName
     $safeMachine = $machine -replace '[^A-Za-z0-9_.-]', '_'
@@ -160,6 +205,19 @@ function Find-OriginalBackup([string]$Target) {
     foreach ($candidate in @($preferred, $legacy)) {
         if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and
             (Get-BytesHash ([IO.File]::ReadAllBytes($candidate))) -eq $originalHash) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+function Find-PluginOriginalBackup([string]$Target) {
+    if ([string]::IsNullOrEmpty($PSScriptRoot)) { return $null }
+    $preferred = Join-Path (Get-BackupLocation $Target) 'NGFW_Plugin.original.dll'
+    $legacy = Join-Path $packageRoot 'backups\NGFW_Plugin.original.dll'
+    foreach ($candidate in @($preferred, $legacy)) {
+        if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and
+            (Get-BytesHash ([IO.File]::ReadAllBytes($candidate))) -eq $pluginOriginalHash) {
             return $candidate
         }
     }
@@ -186,20 +244,49 @@ function Get-VerifiedState([byte[]]$Bytes) {
     return [pscustomobject]@{Hash=$hash; Flags=$flags}
 }
 
-function Get-Status([string]$Target, $Verified) {
+function Get-PluginVerifiedState([byte[]]$Bytes) {
+    $hash = Get-BytesHash $Bytes
+    if ($Bytes.Length -ne $pluginExpectedLength -or -not $pluginStateTable.ContainsKey($hash)) {
+        throw 'USG 插件文件不受支持或已被其他工具修改，已停止操作，未修改文件。'
+    }
+    $state = $pluginStateTable[$hash]
+    $expected = if ($state -eq 'Patched') { $pluginPatchedBytes } else { $pluginOriginalBytes }
+    if (-not (Test-ExpectedBytes $Bytes $pluginPatchOffset $expected) -or
+        -not (Test-ExpectedBytes $Bytes $pluginMarkerOffset $pluginMarkerBytes)) {
+        throw 'USG 修复位置的指令与预期不符，已停止操作，未修改文件。'
+    }
+    return [pscustomobject]@{Hash=$hash; State=$state}
+}
+
+function Get-Status([string]$Target, $Verified, [string]$PluginTarget, $PluginVerified) {
+    $includesUsg = $Fix -in @('All', 'USGBootWait')
     $selected = @($definitions | Where-Object { $Fix -eq 'All' -or $_.Id -eq $Fix })
     $active = @($selected | Where-Object { $Verified.Flags[$_.Index] -eq '1' }).Count
+    $usgState = if ($PluginVerified) { $PluginVerified.State } else { 'NotInstalled' }
+    if ($includesUsg -and $PluginVerified -and $PluginVerified.State -eq 'Patched') {
+        $active++
+    }
+    $selectedCount = $selected.Count + $(if ($includesUsg -and $PluginVerified) { 1 } else { 0 })
     $overall = if ($active -eq 0) { 'Original' }
-        elseif ($active -eq $selected.Count) { 'Patched' } else { 'PartiallyPatched' }
-    return [pscustomobject][ordered]@{
+        elseif ($active -eq $selectedCount) { 'Patched' } else { 'PartiallyPatched' }
+    $result = [ordered]@{
         Target=$Target
         Fix=$Fix
         State=$overall
         VisualEffects=if ($Verified.Flags[0] -eq '1') { 'Patched' } else { 'Original' }
         Clipboard=if ($Verified.Flags[1] -eq '1') { 'Patched' } else { 'Original' }
-        SHA256=$Verified.Hash
-        Backup=(Find-OriginalBackup $Target)
     }
+    if ($includesUsg) {
+        $result['USGBootWait'] = $usgState
+        if ($PluginTarget) {
+            $result['PluginTarget'] = $PluginTarget
+            $result['PluginSHA256'] = $PluginVerified.Hash
+            $result['PluginBackup'] = Find-PluginOriginalBackup $PluginTarget
+        }
+    }
+    $result['SHA256'] = $Verified.Hash
+    $result['Backup'] = Find-OriginalBackup $Target
+    return [pscustomobject]$result
 }
 
 function Write-RepairStep([int]$Step, [string]$Message) {
@@ -209,8 +296,8 @@ function Write-RepairStep([int]$Step, [string]$Message) {
     }
 }
 
-function Write-RepairResult([string]$Target, $Verified, [bool]$Changed) {
-    $status = Get-Status $Target $Verified
+function Write-RepairResult([string]$Target, $Verified, [bool]$Changed, [string]$PluginTarget, $PluginVerified) {
+    $status = Get-Status $Target $Verified $PluginTarget $PluginVerified
     if (-not $HumanReadable) {
         $status | ConvertTo-Json
         return
@@ -239,13 +326,28 @@ function Write-RepairResult([string]$Target, $Verified, [bool]$Changed) {
     $clipboardLabel = if ($status.Clipboard -eq 'Patched') { '已修复' } else { $originalLabel }
     Write-Host ('窗口拖动：' + $visualLabel)
     Write-Host ('剪贴板：  ' + $clipboardLabel)
+    if ($Fix -in @('All', 'USGBootWait')) {
+        $usgLabel = switch ($status.USGBootWait) {
+            'Patched' { '已修复' }
+            'NotInstalled' { '未安装' }
+            default { $originalLabel }
+        }
+        Write-Host ('USG启动等待：' + $usgLabel)
+    }
     if ($Fix -ne 'All') {
-        $selectedLabel = if ($Fix -eq 'Clipboard') { '剪贴板' } else { '窗口拖动' }
+        $selectedLabel = switch ($Fix) {
+            'Clipboard' { '剪贴板' }
+            'VisualEffects' { '窗口拖动' }
+            'USGBootWait' { 'USG 启动等待' }
+        }
         Write-Host ('本次选择：' + $selectedLabel)
     }
     Write-Host ''
     Write-Host ('程序位置：' + $Target)
     if ($status.Backup) { Write-Host ('原版备份：' + $status.Backup) }
+    if ($status.PSObject.Properties['PluginBackup'] -and $status.PluginBackup) {
+        Write-Host ('USG 原版备份：' + $status.PluginBackup)
+    }
 }
 
 function Get-RepairErrorText($Failure) {
@@ -268,9 +370,22 @@ function Invoke-EnspRepair {
     $target = Resolve-EnspExecutable $EnspPath
     [byte[]]$before = [IO.File]::ReadAllBytes($target)
     $verified = Get-VerifiedState $before
+
+    $includeUsg = $Fix -in @('All', 'USGBootWait')
+    $pluginTarget = $null
+    $pluginVerified = $null
+    if ($includeUsg) {
+        $pluginTarget = Resolve-UsgPlugin $target
+        if ($pluginTarget) {
+            $pluginVerified = Get-PluginVerifiedState ([IO.File]::ReadAllBytes($pluginTarget))
+        } elseif ($Fix -eq 'USGBootWait') {
+            throw '未找到受支持的 USG 插件，请确认 eNSP 安装目录包含 plugin\ngfw\NGFW_Plugin.dll。'
+        }
+    }
+
     if ($Mode -eq 'Check') {
         Write-RepairStep 2 '文件校验通过，正在汇总状态。'
-        Write-RepairResult $target $verified $false
+        Write-RepairResult $target $verified $false $pluginTarget $pluginVerified
         return
     }
 
@@ -288,17 +403,31 @@ function Invoke-EnspRepair {
             }
         }
     )
-    if ($changes.Count -eq 0) {
-        Write-RepairResult $target $verified $false
+    $required = if ($changes.Count -gt 0) { Get-VerifiedState $after } else { $verified }
+
+    $pluginNeedsChange = $false
+    $pluginDesiredState = $null
+    $pluginRequiredHash = $null
+    if ($includeUsg -and $pluginTarget) {
+        $pluginDesiredState = if ($Mode -eq 'Apply') { 'Patched' } else { 'Original' }
+        $pluginNeedsChange = $pluginVerified.State -ne $pluginDesiredState
+        if ($pluginNeedsChange) {
+            $pluginRequiredHash = if ($Mode -eq 'Apply') { $pluginPatchedHash } else { $pluginOriginalHash }
+        }
+    }
+
+    if ($changes.Count -eq 0 -and -not $pluginNeedsChange) {
+        Write-RepairResult $target $verified $false $pluginTarget $pluginVerified
         return
     }
-    $required = Get-VerifiedState $after
 
-    foreach ($client in @(Get-Process -Name eNSP_Client -ErrorAction SilentlyContinue)) {
-        $runningPath = $null
-        try { $runningPath = $client.Path } catch { }
-        if ($runningPath -and [IO.Path]::GetFullPath($runningPath) -ieq $target) {
-            throw '请先保存实验并退出 eNSP，再运行修复或还原。'
+    if ($changes.Count -gt 0) {
+        foreach ($client in @(Get-Process -Name eNSP_Client -ErrorAction SilentlyContinue)) {
+            $runningPath = $null
+            try { $runningPath = $client.Path } catch { }
+            if ($runningPath -and [IO.Path]::GetFullPath($runningPath) -ieq $target) {
+                throw '请先保存实验并退出 eNSP，再运行修复或还原。'
+            }
         }
     }
     # A restricted process-path lookup does not bypass the exclusive file lock below.
@@ -331,95 +460,210 @@ function Invoke-EnspRepair {
             throw $detail
         }
         Write-RepairStep 3 '正在重新核验客户端文件...'
-        $completed = Get-VerifiedState ([IO.File]::ReadAllBytes($target))
-        if ($completed.Hash -ne $required.Hash) {
+        $completed = if ($changes.Count -gt 0) {
+            Get-VerifiedState ([IO.File]::ReadAllBytes($target))
+        } else { $verified }
+        if ($changes.Count -gt 0 -and $completed.Hash -ne $required.Hash) {
             throw '管理员操作结束后，文件状态与预期不符，请重新检查客户端。'
         }
-        Write-RepairResult $target $completed $true
+        $completedPlugin = $pluginVerified
+        if ($pluginNeedsChange) {
+            $completedPlugin = Get-PluginVerifiedState ([IO.File]::ReadAllBytes($pluginTarget))
+            if ($completedPlugin.Hash -ne $pluginRequiredHash) {
+                throw '管理员操作结束后，USG 插件状态与预期不符，请重新检查。'
+            }
+        }
+        Write-RepairResult $target $completed ($changes.Count -gt 0 -or $pluginNeedsChange) $pluginTarget $completedPlugin
         return
     }
 
     $step = if ($Mode -eq 'Apply') { '正在保存原版备份并修复所选项目...' }
         else { '正在核对原版备份并还原所选项目...' }
     Write-RepairStep 2 $step
-    $backupDirectory = Get-BackupLocation $target
-    $backupPath = Join-Path $backupDirectory 'eNSP_Client.original.exe'
-    [void][IO.Directory]::CreateDirectory($backupDirectory)
-    if ($Mode -eq 'Apply') {
-        if (Test-Path -LiteralPath $backupPath) {
-            if ((Get-BytesHash ([IO.File]::ReadAllBytes($backupPath))) -ne $originalHash) {
-                throw '原版备份的校验未通过，已停止操作并保留现有备份。'
-            }
-        } else {
-            [byte[]]$original = $before.Clone()
-            foreach ($definition in $definitions) { $original[$definition.Offset] = $definition.Original }
-            if ((Get-BytesHash $original) -ne $originalHash) {
-                throw '生成原版备份时校验失败，已停止操作，未修改客户端。'
-            }
-            $backupStream = [IO.File]::Open($backupPath, [IO.FileMode]::CreateNew,
-                [IO.FileAccess]::Write, [IO.FileShare]::None)
-            try {
-                $backupStream.Write($original,0,$original.Length)
-                $backupStream.Flush($true)
-            } finally { $backupStream.Dispose() }
-        }
-    }
-    if ($Mode -eq 'Restore' -and -not (Test-Path -LiteralPath $backupPath)) {
-        $previousBackup = Find-OriginalBackup $target
-        if ($previousBackup) { Copy-Item -LiteralPath $previousBackup -Destination $backupPath }
-    }
-    if (-not (Test-Path -LiteralPath $backupPath) -or
-        (Get-BytesHash ([IO.File]::ReadAllBytes($backupPath))) -ne $originalHash) {
-        throw '缺少有效的原版备份，请保留并使用此前修复时的工具目录；客户端未修改。'
-    }
+    $backupPath = $null
+    $pluginBackupPath = $null
 
-    $stream = [IO.File]::Open($target,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
-    try {
-        if ((Get-BytesHash (Read-LockedBytes $stream)) -ne $verified.Hash) {
-            throw '准备操作期间客户端文件发生变化，已停止写入，请重新检查。'
+    if ($changes.Count -gt 0) {
+        $backupDirectory = Get-BackupLocation $target
+        $backupPath = Join-Path $backupDirectory 'eNSP_Client.original.exe'
+        [void][IO.Directory]::CreateDirectory($backupDirectory)
+        if ($Mode -eq 'Apply') {
+            if (Test-Path -LiteralPath $backupPath) {
+                if ((Get-BytesHash ([IO.File]::ReadAllBytes($backupPath))) -ne $originalHash) {
+                    throw '原版备份的校验未通过，已停止操作并保留现有备份。'
+                }
+            } else {
+                [byte[]]$original = $before.Clone()
+                foreach ($definition in $definitions) { $original[$definition.Offset] = $definition.Original }
+                if ((Get-BytesHash $original) -ne $originalHash) {
+                    throw '生成原版备份时校验失败，已停止操作，未修改客户端。'
+                }
+                $backupStream = [IO.File]::Open($backupPath, [IO.FileMode]::CreateNew,
+                    [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try {
+                    $backupStream.Write($original,0,$original.Length)
+                    $backupStream.Flush($true)
+                } finally { $backupStream.Dispose() }
+            }
         }
+        if ($Mode -eq 'Restore' -and -not (Test-Path -LiteralPath $backupPath)) {
+            $previousBackup = Find-OriginalBackup $target
+            if ($previousBackup) { Copy-Item -LiteralPath $previousBackup -Destination $backupPath }
+        }
+        if (-not (Test-Path -LiteralPath $backupPath) -or
+            (Get-BytesHash ([IO.File]::ReadAllBytes($backupPath))) -ne $originalHash) {
+            throw '缺少有效的原版备份，请保留并使用此前修复时的工具目录；客户端未修改。'
+        }
+
+        $stream = [IO.File]::Open($target,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
         try {
-            foreach ($change in $changes) {
-                [void]$stream.Seek($change.Offset,[IO.SeekOrigin]::Begin)
-                $stream.WriteByte($change.After)
+            if ((Get-BytesHash (Read-LockedBytes $stream)) -ne $verified.Hash) {
+                throw '准备操作期间客户端文件发生变化，已停止写入，请重新检查。'
             }
-            $stream.Flush($true)
-            Write-RepairStep 3 '正在校验修改后的客户端文件...'
-            if ((Get-BytesHash (Read-LockedBytes $stream)) -ne $required.Hash) {
-                throw '写入后文件校验失败，正在尝试恢复操作前的字节。'
-            }
-        } catch {
-            $writeFailure = $_
             try {
                 foreach ($change in $changes) {
                     [void]$stream.Seek($change.Offset,[IO.SeekOrigin]::Begin)
-                    $stream.WriteByte($change.Before)
+                    $stream.WriteByte($change.After)
                 }
                 $stream.Flush($true)
-                if ((Get-BytesHash (Read-LockedBytes $stream)) -ne $verified.Hash) {
-                    throw '自动恢复操作前字节后的文件校验失败。'
+                Write-RepairStep 3 '正在校验修改后的客户端文件...'
+                if ((Get-BytesHash (Read-LockedBytes $stream)) -ne $required.Hash) {
+                    throw '写入后文件校验失败，正在尝试恢复操作前的字节。'
                 }
             } catch {
-                throw ('文件修改和自动恢复均未完成，请使用已验证的原版备份恢复：' +
-                    $backupPath + '。详细原因：' + $_.Exception.Message)
+                $writeFailure = $_
+                try {
+                    foreach ($change in $changes) {
+                        [void]$stream.Seek($change.Offset,[IO.SeekOrigin]::Begin)
+                        $stream.WriteByte($change.Before)
+                    }
+                    $stream.Flush($true)
+                    if ((Get-BytesHash (Read-LockedBytes $stream)) -ne $verified.Hash) {
+                        throw '自动恢复操作前字节后的文件校验失败。'
+                    }
+                } catch {
+                    throw ('文件修改和自动恢复均未完成，请使用已验证的原版备份恢复：' +
+                        $backupPath + '。详细原因：' + $_.Exception.Message)
+                }
+                throw $writeFailure
             }
-            throw $writeFailure
+        } finally { $stream.Dispose() }
+    }
+
+    if ($pluginNeedsChange) {
+        [byte[]]$pluginBefore = [IO.File]::ReadAllBytes($pluginTarget)
+        if ((Get-BytesHash $pluginBefore) -ne $pluginVerified.Hash) {
+            throw '准备操作期间 USG 插件文件发生变化，已停止写入，请重新检查。'
         }
-    } finally { $stream.Dispose() }
+        $pluginBackupDirectory = Get-BackupLocation $pluginTarget
+        $pluginBackupPath = Join-Path $pluginBackupDirectory 'NGFW_Plugin.original.dll'
+        [void][IO.Directory]::CreateDirectory($pluginBackupDirectory)
+        if ($Mode -eq 'Apply') {
+            if (Test-Path -LiteralPath $pluginBackupPath) {
+                if ((Get-BytesHash ([IO.File]::ReadAllBytes($pluginBackupPath))) -ne $pluginOriginalHash) {
+                    throw 'USG 原版备份的校验未通过，已停止操作并保留现有备份。'
+                }
+            } else {
+                $original = $pluginBefore.Clone()
+                [Buffer]::BlockCopy($pluginOriginalBytes, 0, $original, $pluginPatchOffset, $pluginOriginalBytes.Length)
+                if ((Get-BytesHash $original) -ne $pluginOriginalHash) {
+                    throw '生成 USG 原版备份时校验失败，已停止操作，未修改插件。'
+                }
+                $backupStream = [IO.File]::Open($pluginBackupPath, [IO.FileMode]::CreateNew,
+                    [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try {
+                    $backupStream.Write($original,0,$original.Length)
+                    $backupStream.Flush($true)
+                } finally { $backupStream.Dispose() }
+            }
+        }
+        if ($Mode -eq 'Restore' -and -not (Test-Path -LiteralPath $pluginBackupPath)) {
+            $previousBackup = Find-PluginOriginalBackup $pluginTarget
+            if ($previousBackup) {
+                Copy-Item -LiteralPath $previousBackup -Destination $pluginBackupPath
+            } else {
+                $original = $pluginBefore.Clone()
+                [Buffer]::BlockCopy($pluginOriginalBytes, 0, $original, $pluginPatchOffset, $pluginOriginalBytes.Length)
+                if ((Get-BytesHash $original) -ne $pluginOriginalHash) {
+                    throw '无法重建 USG 原版备份，已停止操作，未修改插件。'
+                }
+                $backupStream = [IO.File]::Open($pluginBackupPath, [IO.FileMode]::CreateNew,
+                    [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try {
+                    $backupStream.Write($original,0,$original.Length)
+                    $backupStream.Flush($true)
+                } finally { $backupStream.Dispose() }
+            }
+        }
+        if (-not (Test-Path -LiteralPath $pluginBackupPath) -or
+            (Get-BytesHash ([IO.File]::ReadAllBytes($pluginBackupPath))) -ne $pluginOriginalHash) {
+            throw '缺少有效的 USG 原版备份，已停止操作；USG 插件未修改。'
+        }
+
+        $requiredPluginBytes = if ($pluginDesiredState -eq 'Patched') { $pluginPatchedBytes } else { $pluginOriginalBytes }
+        $previousPluginBytes = if ($pluginVerified.State -eq 'Patched') { $pluginPatchedBytes } else { $pluginOriginalBytes }
+        $pluginStream = [IO.File]::Open($pluginTarget,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        try {
+            if ((Get-BytesHash (Read-LockedBytes $pluginStream)) -ne $pluginVerified.Hash) {
+                throw '准备操作期间 USG 插件文件发生变化，已停止写入，请重新检查。'
+            }
+            try {
+                [void]$pluginStream.Seek($pluginPatchOffset,[IO.SeekOrigin]::Begin)
+                $pluginStream.Write($requiredPluginBytes,0,$requiredPluginBytes.Length)
+                $pluginStream.Flush($true)
+                if ($changes.Count -eq 0) {
+                    Write-RepairStep 3 '正在校验修改后的 USG 插件文件...'
+                }
+                $pluginAfter = Get-PluginVerifiedState (Read-LockedBytes $pluginStream)
+                if ($pluginAfter.Hash -ne $pluginRequiredHash) {
+                    throw '写入后 USG 插件校验失败，正在尝试恢复操作前的字节。'
+                }
+            } catch {
+                $writeFailure = $_
+                try {
+                    [void]$pluginStream.Seek($pluginPatchOffset,[IO.SeekOrigin]::Begin)
+                    $pluginStream.Write($previousPluginBytes,0,$previousPluginBytes.Length)
+                    $pluginStream.Flush($true)
+                    if ((Get-BytesHash (Read-LockedBytes $pluginStream)) -ne $pluginVerified.Hash) {
+                        throw '自动恢复 USG 插件操作前字节后的校验失败。'
+                    }
+                } catch {
+                    throw ('USG 插件修改和自动恢复均未完成，请使用已验证的原版备份恢复：' +
+                        $pluginBackupPath + '。详细原因：' + $_.Exception.Message)
+                }
+                throw $writeFailure
+            }
+        } finally { $pluginStream.Dispose() }
+    }
+
+    $clientFinal = if ($changes.Count -gt 0) { $required } else { $verified }
+    $pluginFinal = $pluginVerified
+    if ($pluginNeedsChange) {
+        $pluginFinal = Get-PluginVerifiedState ([IO.File]::ReadAllBytes($pluginTarget))
+    }
+    $usgFinalState = if ($pluginTarget) {
+        if ($pluginNeedsChange) { $pluginDesiredState } else { $pluginVerified.State }
+    } else { 'NotInstalled' }
 
     $record = [ordered]@{
         TimeUtc=[DateTime]::UtcNow.ToString('o')
         Mode=$Mode; Fix=$Fix; Target=$target; Backup=$backupPath
-        BeforeSHA256=$verified.Hash; AfterSHA256=$required.Hash
+        BeforeSHA256=$verified.Hash; AfterSHA256=$clientFinal.Hash
         ChangedBytes=$changes.Count; Changes=$changes
-        VisualEffects=if ($required.Flags[0] -eq '1') { 'Patched' } else { 'Original' }
-        Clipboard=if ($required.Flags[1] -eq '1') { 'Patched' } else { 'Original' }
+        VisualEffects=if ($clientFinal.Flags[0] -eq '1') { 'Patched' } else { 'Original' }
+        Clipboard=if ($clientFinal.Flags[1] -eq '1') { 'Patched' } else { 'Original' }
+        USGBootWait=$usgFinalState
+        PluginTarget=$pluginTarget
+        PluginBackup=$pluginBackupPath
+        PluginBeforeSHA256=if ($includeUsg) { $pluginVerified.Hash } else { $null }
+        PluginAfterSHA256=if ($pluginFinal) { $pluginFinal.Hash } else { $null }
+        PluginChangedBytes=if ($pluginNeedsChange) { $pluginPatchedBytes.Length } else { 0 }
     }
     $recordPath = Join-Path $packageRoot ('repair-' + $Mode + '-' +
         (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8) + '.json')
     try { $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $recordPath -Encoding UTF8 }
     catch { Write-Warning ('文件修改已校验通过，但操作记录保存失败：' + $_.Exception.Message) }
-    if ($HumanReadable) { Write-RepairResult $target $required $true }
+    if ($HumanReadable) { Write-RepairResult $target $clientFinal $true $pluginTarget $pluginFinal }
     else { $record | ConvertTo-Json -Depth 4 }
 }
 

@@ -1,9 +1,10 @@
 # eNSP Client Fix
 
-一次性修复旧版 eNSP 的窗口拖动效果和剪贴板释放问题。修复后使用原来的 eNSP 快捷方式即可。
+一次性修复旧版 eNSP 的窗口拖动效果、剪贴板释放问题和 USG6000V 启动等待超时。修复后使用原来的 eNSP 快捷方式即可。
 
 - **窗口拖动效果**：保留 Windows“拖动时显示窗口内容”的设置。
 - **剪贴板释放**：读取文本失败时也释放剪贴板，避免其他软件持续无法复制粘贴。
+- **USG6000V 启动等待**：遇到控制连接暂时超时时继续等待，避免 USG 在慢启动环境中被提前判定为启动失败。
 
 ## 窗口拖动效果对比
 
@@ -20,7 +21,7 @@
 3. 修复执行一次即可；写程序目录时会请求 Windows 管理员权限。
 4. 保留工具目录下的 backups/，供还原使用。
 
-窗口会明确显示“检查完成”“修复成功”或“还原成功”，并分别列出窗口拖动、剪贴板的状态。重复操作时会提示“无需修复”或“无需还原”；失败时会显示原因。
+窗口会明确显示“检查完成”“修复成功”或“还原成功”，并分别列出窗口拖动、剪贴板和 USG 启动等待的状态。重复操作时会提示“无需修复”或“无需还原”；失败时会显示原因。
 
 也可以使用 Windows 自带的 PowerShell：
 
@@ -30,12 +31,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Repair-eNSP.ps1" -Mod
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Repair-eNSP.ps1" -Mode Restore
 ~~~
 
-默认操作两项修复。单独处理一项时，使用 -Fix：
+默认操作三项修复。单独处理一项时，使用 -Fix：
 
 ~~~powershell
 .\Repair-eNSP.ps1 -Mode Apply -Fix Clipboard
 .\Repair-eNSP.ps1 -Mode Restore -Fix Clipboard
 .\Repair-eNSP.ps1 -Mode Apply -Fix VisualEffects
+.\Repair-eNSP.ps1 -Mode Apply -Fix USGBootWait
 ~~~
 
 脚本自动读取安装信息和桌面快捷方式。无法定位或存在多个安装时，指定程序或安装目录：
@@ -43,6 +45,23 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Repair-eNSP.ps1" -Mod
 ~~~powershell
 .\Repair-eNSP.ps1 -Mode Apply -EnspPath 'E:\教学 软件\eNSP'
 ~~~
+
+## USG6000V 启动等待修复
+
+VirtualBox 在 Hyper-V 或 WSL2 开启时会通过 Windows Hypervisor Platform 运行，USG6000V 首次启动可能很慢。eNSP 在配置上传后等待控制连接；如果收到一次 WSAETIMEDOUT（10060），原分支会立刻把 USG 标记为启动失败。
+
+此修复保留原有的 20 秒接收等待，只在启动阶段收到 10060 时返回 `recv` 继续等待。其他网络错误、正常数据、连接关闭和停止状态保持原逻辑。修复不会加快 USG 本身启动；在 WHP 环境中首次启动仍可能需要数分钟，期间不要关闭 eNSP 或设备窗口。
+
+当前支持经过核对的 **eNSP 1.3.00.100 USG 插件**，`NGFW_Plugin.dll` 大小为 393,216 字节。
+
+| 状态 | SHA256 |
+|---|---|
+| 原版 | a71b488ed31c038aae39863d47f253de8c7c46c2881f52d7868a83809defa14a |
+| USG 启动等待修复 | c1d410348503a0920c6e00705d9ab7bc54e83e1d1b0538f15001006688551164 |
+
+修改范围为 `NGFW_Plugin.dll` 偏移 `0x620F` 至 `0x622A` 的 28 字节启动错误分支。应用前检查完整文件哈希、原始字节和相邻标记，写入时取得独占句柄，写后再次核对完整哈希；写入失败时恢复原字节。
+
+已在 Windows 11、VirtualBox 7.2.22、Hyper-V 开启、WHP 后端和 eNSP 1.3.00.100 下验证 USG 完成启动。验证时 USG 虚拟机配置为 2 个 vCPU、4 GB 内存；该配置用于复现实验，脚本只修改插件，不修改 VirtualBox 配置。
 
 ## 支持范围
 
@@ -66,7 +85,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Repair-eNSP.ps1" -Mod
 
 剪贴板缺陷位于文本粘贴路径：OpenClipboard 成功后，如果 GetClipboardData(CF_TEXT) 返回空句柄，原分支直接退出，跳过 CloseClipboard。复制图片、文件等内容后粘贴，可能触发这个分支。
 
-修改前检查完整文件哈希和周围指令，写入时获取独占句柄，写后再次核对完整哈希。失败时尝试恢复原字节并校验。两项修复可以分别应用和还原。
+修改前检查完整文件哈希和周围指令，写入时获取独占句柄，写后再次核对完整哈希。失败时尝试恢复原字节并校验。三项修复可以分别应用和还原。
 
 ## 备份与还原
 
@@ -80,6 +99,15 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Repair-eNSP.ps1" -Mod
 | Actions：Windows Server 2022 x64 | 脚本语法、未知文件拒绝、发布包和三个 BAT |
 | Actions：Windows Server 2025 x64 | 脚本语法、未知文件拒绝、发布包和三个 BAT |
 | 本机：Windows 11 x64 | 真实文件的 12 种修补组合、还原、备份及独占锁、隔离剪贴板对照 |
+| 本机：Windows 11 x64 + VirtualBox 7.2.22 | USG 插件完整修补闭环、超时分支解码，以及真实 USG 启动 |
+
+USG6000V 插件修复的语法、未知文件拒绝、修补、还原和解码跳转目标测试：
+
+~~~powershell
+.\tests\Test-USGRepair.ps1 -OriginalFile '完整路径\eNSP_Client.original.exe' -OriginalPluginFile '完整路径\NGFW_Plugin.dll'
+~~~
+
+测试使用临时副本，覆盖只读检查、重复执行、备份损坏和文件占用拒绝。
 
 以下测试脚本位于仓库源码的 tests/ 目录。
 

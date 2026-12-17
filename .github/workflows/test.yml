@@ -26,6 +26,9 @@ jobs:
       - name: Check syntax and refuse unsupported files
         shell: powershell
         run: .\tests\Test-Repair.ps1
+      - name: Check USG repair syntax and refuse unsupported files
+        shell: powershell
+        run: .\tests\Test-USGRepair.ps1
       - name: Build and test release package
         shell: powershell
         run: |

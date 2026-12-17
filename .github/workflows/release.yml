@@ -33,9 +33,10 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $notes = @'
-          一次性修复 eNSP 的窗口拖动效果与剪贴板释放问题。
+          一次性修复 eNSP 的窗口拖动效果、剪贴板释放问题与 USG6000V 启动等待超时。
 
           下载 ZIP 并完整解压，使用 检查.bat、修复.bat、还原.bat。
+          修复.bat 同时处理窗口拖动、剪贴板和 USG6000V 启动等待。
           支持经过完整文件哈希核对的 eNSP 1.3.00.100，修复前保存原文件备份。
           '@
           $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'

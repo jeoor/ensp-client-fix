@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$ArchivePath,
-    [string]$OriginalFile
+    [string]$OriginalFile,
+    [string]$OriginalPluginFile
 )
 $ErrorActionPreference='Stop'
 $expected=@('Repair-eNSP.ps1','检查.bat','修复.bat','还原.bat','README.md','LICENSE')
@@ -41,8 +42,10 @@ function Invoke-Launcher([string]$Name,[int]$ExpectedExit,[string]$ExpectedMessa
         if($ExpectedExit -ne 0 -and $output -match '\[(?:修复成功|还原成功|无需修复|无需还原|检查完成)\]'){
             throw ($Name+' reported success for a failed operation: '+$output)
         }
-        if($ExpectedExit -eq 0 -and ($output -notmatch '窗口拖动：' -or $output -notmatch '剪贴板：')){
-            throw ($Name+' did not show both repair states: '+$output)
+        if($ExpectedExit -eq 0){
+            if($output -notmatch '窗口拖动：' -or $output -notmatch '剪贴板：' -or $output -notmatch 'USG启动等待：'){
+                throw ($Name+' did not show all repair states: '+$output)
+            }
         }
     }finally{$process.Dispose()}
 }
@@ -55,13 +58,25 @@ try{
         $originalHash='e2cdd4c77eaca23fbc84c9e466e6847988cc42a349df3ede0b65c1c1f8080b7e'
         if((Get-FileHash -LiteralPath $OriginalFile -Algorithm SHA256).Hash.ToLowerInvariant() -ne $originalHash){throw 'Unsupported private fixture.'}
         Copy-Item -LiteralPath $OriginalFile -Destination $target
+        $pluginHash='a71b488ed31c038aae39863d47f253de8c7c46c2881f52d7868a83809defa14a'
+        $patchedPluginHash='c1d410348503a0920c6e00705d9ab7bc54e83e1d1b0538f15001006688551164'
+        $plugin=$null
+        if($OriginalPluginFile){
+            if((Get-FileHash -LiteralPath $OriginalPluginFile -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pluginHash){throw 'Unsupported private USG plugin fixture.'}
+            $pluginDirectory=Join-Path $directory 'plugin\ngfw'
+            [void][IO.Directory]::CreateDirectory($pluginDirectory)
+            $plugin=Join-Path $pluginDirectory 'NGFW_Plugin.dll'
+            Copy-Item -LiteralPath $OriginalPluginFile -Destination $plugin
+        }
         Invoke-Launcher '检查.bat' 0 '[检查完成] 所选项目尚未修复。'
         Invoke-Launcher '修复.bat' 0 '[修复成功]'
         if((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant() -ne '50e64999d0f3e9937fb8131066dd22615eda90c64b7bbdd64d5b4b937d2e4ed7'){throw 'Packaged repair hash mismatch.'}
+        if($plugin -and (Get-FileHash -LiteralPath $plugin -Algorithm SHA256).Hash.ToLowerInvariant() -ne $patchedPluginHash){throw 'Packaged USG repair hash mismatch.'}
         Invoke-Launcher '修复.bat' 0 '[无需修复]'
         Invoke-Launcher '检查.bat' 0 '[检查完成] 所选项目均已修复。'
         Invoke-Launcher '还原.bat' 0 '[还原成功]'
         if((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant() -ne $originalHash){throw 'Packaged restoration hash mismatch.'}
+        if($plugin -and (Get-FileHash -LiteralPath $plugin -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pluginHash){throw 'Packaged USG restoration hash mismatch.'}
         Invoke-Launcher '还原.bat' 0 '[无需还原]'
         [byte[]]$partial=[IO.File]::ReadAllBytes($target)
         $partial[0x3BE2B]=0xEB
@@ -75,7 +90,7 @@ try{
         [IO.File]::WriteAllBytes($backups[0].FullName,[byte[]](1,2,3,4))
         Invoke-Launcher '修复.bat' 1 '[修复失败] 原版备份的校验未通过'
         if((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $before){throw 'Failed launchers changed the private fixture.'}
-        $coverage='private executable roundtrip'
+        $coverage=if($plugin){'private executable and plugin roundtrip'}else{'private executable roundtrip'}
     }else{
         [IO.File]::WriteAllBytes($target,[byte[]](1,2,3,4))
         $before=(Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
