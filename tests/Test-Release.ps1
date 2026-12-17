@@ -59,7 +59,7 @@ try{
         if((Get-FileHash -LiteralPath $OriginalFile -Algorithm SHA256).Hash.ToLowerInvariant() -ne $originalHash){throw 'Unsupported private fixture.'}
         Copy-Item -LiteralPath $OriginalFile -Destination $target
         $pluginHash='a71b488ed31c038aae39863d47f253de8c7c46c2881f52d7868a83809defa14a'
-        $patchedPluginHash='c1d410348503a0920c6e00705d9ab7bc54e83e1d1b0538f15001006688551164'
+        $patchedPluginHash='0b174104d2404a512225331fab3f1a172ea818868ab5f65439ab65fc09ac37ed'
         $plugin=$null
         if($OriginalPluginFile){
             if((Get-FileHash -LiteralPath $OriginalPluginFile -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pluginHash){throw 'Unsupported private USG plugin fixture.'}

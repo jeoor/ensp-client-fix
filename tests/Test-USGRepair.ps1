@@ -15,7 +15,8 @@ if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 $clientOriginalHash = 'e2cdd4c77eaca23fbc84c9e466e6847988cc42a349df3ede0b65c1c1f8080b7e'
 $clientAllHash = '50e64999d0f3e9937fb8131066dd22615eda90c64b7bbdd64d5b4b937d2e4ed7'
 $pluginOriginalHash = 'a71b488ed31c038aae39863d47f253de8c7c46c2881f52d7868a83809defa14a'
-$pluginPatchedHash = 'c1d410348503a0920c6e00705d9ab7bc54e83e1d1b0538f15001006688551164'
+$pluginPatchedHash = '0b174104d2404a512225331fab3f1a172ea818868ab5f65439ab65fc09ac37ed'
+$pluginLegacyPatchedHash = 'c1d410348503a0920c6e00705d9ab7bc54e83e1d1b0538f15001006688551164'
 $tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
 $tempRoot = Join-Path $tempParent ('ensp-usg-test-' + [Guid]::NewGuid().ToString('N'))
 if (Test-Path -LiteralPath $tempRoot) { throw 'Temporary test directory already exists.' }
@@ -60,6 +61,7 @@ $result=[ordered]@{
     RetryBranch='not-run'
     IdempotentApply='not-run'
     ReadOnlyCheck='not-run'
+    LegacyUpgrade='not-run'
     CorruptBackupRefusal='not-run'
     LockedFileRefusal='not-run'
 }
@@ -133,14 +135,21 @@ try {
 
         [byte[]]$patched=[IO.File]::ReadAllBytes($fixture.Plugin)
         if ($patched[0x61B8] -ne 0x74 -or $patched[0x61B9] -ne 0x55 -or
-            $patched[0x621A] -ne 0x74 -or
             [BitConverter]::ToString($patched,0x620F,6) -ne 'FF-15-10-15-04-10' -or
-            [BitConverter]::ToString($patched,0x6215,7) -ne '3D-4C-27-00-00-74-8E') {
+            [BitConverter]::ToString($patched,0x6215,7) -ne '3D-4C-27-00-00-75-0B' -or
+            [BitConverter]::ToString($patched,0x621C,6) -ne '8B-8E-94-04-00-00' -or
+            [BitConverter]::ToString($patched,0x6222,5) -ne 'E9-D8-FF-FF-FF' -or
+            [BitConverter]::ToString($patched,0x5935A,4) -ne '00-00-00-00' -or
+            [BitConverter]::ToString($patched,0x59358,2) -ne '11-32') {
             throw 'Patched branch bytes do not match the expected timeout retry.'
         }
         $displacement=[int]$patched[0x621B]
         if ($displacement -ge 128) { $displacement-=256 }
-        if ((0x621C + $displacement) -ne 0x61AA) {
+        if ((0x621C + $displacement) -ne 0x6227) {
+            throw 'The non-timeout branch does not reach the failure state.'
+        }
+        $jumpDisplacement=[BitConverter]::ToInt32($patched,0x6223)
+        if ((0x6227 + $jumpDisplacement) -ne 0x61FF) {
             throw 'The timeout branch does not return to the recv call.'
         }
         $result.RetryBranch='passed'
@@ -158,6 +167,23 @@ try {
         [void](Invoke-Fixture 'Restore' 'USGBootWait' $fixture.Install $true)
         Assert-Hash $fixture.Plugin $pluginOriginalHash
         Assert-Hash $fixture.Client $clientOriginalHash
+
+        $legacyFixture=New-Fixture '旧版补丁升级 中文 空格'
+        [byte[]]$legacyPatch=[byte[]](0xFF,0x15,0x10,0x15,0x04,0x10,0x3D,0x4C,0x27,0x00,0x00,
+            0x74,0x8E,0xC7,0x46,0x08,0x01,0x00,0x00,0x00,0x88,0x5E,0x04,0xE9,0xF3,0x00,0x00,0x00)
+        [byte[]]$legacyBytes=[IO.File]::ReadAllBytes($legacyFixture.Plugin)
+        [Buffer]::BlockCopy($legacyPatch,0,$legacyBytes,0x620F,$legacyPatch.Length)
+        [IO.File]::WriteAllBytes($legacyFixture.Plugin,$legacyBytes)
+        Assert-Hash $legacyFixture.Plugin $pluginLegacyPatchedHash
+        $legacyStatus=Invoke-Fixture 'Check' 'USGBootWait' $legacyFixture.Install $true | ConvertFrom-Json
+        if ($legacyStatus.USGBootWait -ne 'LegacyBroken') {
+            throw 'The legacy broken USG patch was not identified.'
+        }
+        [void](Invoke-Fixture 'Apply' 'USGBootWait' $legacyFixture.Install $true)
+        Assert-Hash $legacyFixture.Plugin $pluginPatchedHash
+        [void](Invoke-Fixture 'Restore' 'USGBootWait' $legacyFixture.Install $true)
+        Assert-Hash $legacyFixture.Plugin $pluginOriginalHash
+        $result.LegacyUpgrade='passed'
 
         [byte[]]$badBackup=[IO.File]::ReadAllBytes($pluginBackup)
         $badBackup[0]=$badBackup[0] -bxor 1

@@ -54,15 +54,22 @@ $definitions = @(
     }
 )
 $pluginOriginalHash = 'a71b488ed31c038aae39863d47f253de8c7c46c2881f52d7868a83809defa14a'
-$pluginPatchedHash = 'c1d410348503a0920c6e00705d9ab7bc54e83e1d1b0538f15001006688551164'
+$pluginPatchedHash = '0b174104d2404a512225331fab3f1a172ea818868ab5f65439ab65fc09ac37ed'
+$pluginLegacyPatchedHash = 'c1d410348503a0920c6e00705d9ab7bc54e83e1d1b0538f15001006688551164'
 $pluginStateTable = @{
     $pluginOriginalHash = 'Original'
     $pluginPatchedHash = 'Patched'
+    $pluginLegacyPatchedHash = 'LegacyBroken'
 }
 $pluginExpectedLength = 393216
 $pluginPatchOffset = 0x620F
 $pluginMarkerOffset = 0x61B8
 $pluginMarkerBytes = [byte[]](0x74, 0x55)
+$pluginCallRelocationOffset = 0x59358
+$pluginCallRelocationBytes = [byte[]](0x11, 0x32)
+$pluginRelocationOffset = 0x5935A
+$pluginRelocationOriginalBytes = [byte[]](0x17, 0x32, 0x1D, 0x32)
+$pluginRelocationPatchedBytes = [byte[]](0x00, 0x00, 0x00, 0x00)
 $pluginOriginalBytes = [byte[]](
     0xFF, 0x15, 0x10, 0x15, 0x04, 0x10,
     0x8B, 0x15, 0xAC, 0x70, 0x05, 0x10,
@@ -70,15 +77,22 @@ $pluginOriginalBytes = [byte[]](
     0x68, 0x68, 0x63, 0x04, 0x10,
     0x52,
     0xB9, 0x01, 0x00, 0x00, 0x00,
-    0xE8, 0x84, 0xA9, 0x00
+    0xE8, 0x84, 0xA9, 0x00, 0x00,
+    0x83, 0xC4, 0x0C,
+    0xC7, 0x46, 0x08, 0x01, 0x00, 0x00, 0x00,
+    0x88, 0x5E, 0x04,
+    0xE9, 0xE0, 0x00, 0x00, 0x00
 )
 $pluginPatchedBytes = [byte[]](
     0xFF, 0x15, 0x10, 0x15, 0x04, 0x10,
     0x3D, 0x4C, 0x27, 0x00, 0x00,
-    0x74, 0x8E,
+    0x75, 0x0B,
+    0x8B, 0x8E, 0x94, 0x04, 0x00, 0x00,
+    0xE9, 0xD8, 0xFF, 0xFF, 0xFF,
     0xC7, 0x46, 0x08, 0x01, 0x00, 0x00, 0x00,
     0x88, 0x5E, 0x04,
-    0xE9, 0xF3, 0x00, 0x00, 0x00
+    0xE9, 0xE8, 0x00, 0x00, 0x00,
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
 )
 
 function Get-BytesHash([byte[]]$Data) {
@@ -103,6 +117,17 @@ function Test-ExpectedBytes([byte[]]$Bytes, [int]$Offset, [byte[]]$Expected) {
         if ($Bytes[$Offset + $index] -ne $Expected[$index]) { return $false }
     }
     return $true
+}
+
+function Set-PluginStateBytes([byte[]]$Bytes, [string]$State) {
+    [byte[]]$code = $pluginOriginalBytes
+    [byte[]]$relocation = $pluginRelocationOriginalBytes
+    if ($State -eq 'Patched') {
+        $code = $pluginPatchedBytes
+        $relocation = $pluginRelocationPatchedBytes
+    }
+    [Buffer]::BlockCopy($code, 0, $Bytes, $pluginPatchOffset, $code.Length)
+    [Buffer]::BlockCopy($relocation, 0, $Bytes, $pluginRelocationOffset, $relocation.Length)
 }
 
 
@@ -250,9 +275,22 @@ function Get-PluginVerifiedState([byte[]]$Bytes) {
         throw 'USG 插件文件不受支持或已被其他工具修改，已停止操作，未修改文件。'
     }
     $state = $pluginStateTable[$hash]
-    $expected = if ($state -eq 'Patched') { $pluginPatchedBytes } else { $pluginOriginalBytes }
-    if (-not (Test-ExpectedBytes $Bytes $pluginPatchOffset $expected) -or
-        -not (Test-ExpectedBytes $Bytes $pluginMarkerOffset $pluginMarkerBytes)) {
+    [byte[]]$expected = if ($state -eq 'Patched') {
+        $pluginPatchedBytes
+    } elseif ($state -eq 'Original') {
+        $pluginOriginalBytes
+    } else {
+        $null
+    }
+    [byte[]]$expectedRelocation = if ($state -eq 'Patched') {
+        $pluginRelocationPatchedBytes
+    } else {
+        $pluginRelocationOriginalBytes
+    }
+    if (($expected -and -not (Test-ExpectedBytes $Bytes $pluginPatchOffset $expected)) -or
+        -not (Test-ExpectedBytes $Bytes $pluginMarkerOffset $pluginMarkerBytes) -or
+        -not (Test-ExpectedBytes $Bytes $pluginCallRelocationOffset $pluginCallRelocationBytes) -or
+        -not (Test-ExpectedBytes $Bytes $pluginRelocationOffset $expectedRelocation)) {
         throw 'USG 修复位置的指令与预期不符，已停止操作，未修改文件。'
     }
     return [pscustomobject]@{Hash=$hash; State=$state}
@@ -329,6 +367,7 @@ function Write-RepairResult([string]$Target, $Verified, [bool]$Changed, [string]
     if ($Fix -in @('All', 'USGBootWait')) {
         $usgLabel = switch ($status.USGBootWait) {
             'Patched' { '已修复' }
+            'LegacyBroken' { '旧版异常补丁（建议修复）' }
             'NotInstalled' { '未安装' }
             default { $originalLabel }
         }
@@ -565,7 +604,7 @@ function Invoke-EnspRepair {
                 }
             } else {
                 $original = $pluginBefore.Clone()
-                [Buffer]::BlockCopy($pluginOriginalBytes, 0, $original, $pluginPatchOffset, $pluginOriginalBytes.Length)
+                Set-PluginStateBytes $original 'Original'
                 if ((Get-BytesHash $original) -ne $pluginOriginalHash) {
                     throw '生成 USG 原版备份时校验失败，已停止操作，未修改插件。'
                 }
@@ -583,7 +622,7 @@ function Invoke-EnspRepair {
                 Copy-Item -LiteralPath $previousBackup -Destination $pluginBackupPath
             } else {
                 $original = $pluginBefore.Clone()
-                [Buffer]::BlockCopy($pluginOriginalBytes, 0, $original, $pluginPatchOffset, $pluginOriginalBytes.Length)
+                Set-PluginStateBytes $original 'Original'
                 if ((Get-BytesHash $original) -ne $pluginOriginalHash) {
                     throw '无法重建 USG 原版备份，已停止操作，未修改插件。'
                 }
@@ -600,8 +639,12 @@ function Invoke-EnspRepair {
             throw '缺少有效的 USG 原版备份，已停止操作；USG 插件未修改。'
         }
 
-        $requiredPluginBytes = if ($pluginDesiredState -eq 'Patched') { $pluginPatchedBytes } else { $pluginOriginalBytes }
-        $previousPluginBytes = if ($pluginVerified.State -eq 'Patched') { $pluginPatchedBytes } else { $pluginOriginalBytes }
+        [byte[]]$requiredPluginBytes = if ($pluginDesiredState -eq 'Patched') { $pluginPatchedBytes } else { $pluginOriginalBytes }
+        [byte[]]$requiredRelocationBytes = if ($pluginDesiredState -eq 'Patched') {
+            $pluginRelocationPatchedBytes
+        } else {
+            $pluginRelocationOriginalBytes
+        }
         $pluginStream = [IO.File]::Open($pluginTarget,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
         try {
             if ((Get-BytesHash (Read-LockedBytes $pluginStream)) -ne $pluginVerified.Hash) {
@@ -610,6 +653,8 @@ function Invoke-EnspRepair {
             try {
                 [void]$pluginStream.Seek($pluginPatchOffset,[IO.SeekOrigin]::Begin)
                 $pluginStream.Write($requiredPluginBytes,0,$requiredPluginBytes.Length)
+                [void]$pluginStream.Seek($pluginRelocationOffset,[IO.SeekOrigin]::Begin)
+                $pluginStream.Write($requiredRelocationBytes,0,$requiredRelocationBytes.Length)
                 $pluginStream.Flush($true)
                 if ($changes.Count -eq 0) {
                     Write-RepairStep 3 '正在校验修改后的 USG 插件文件...'
@@ -621,11 +666,12 @@ function Invoke-EnspRepair {
             } catch {
                 $writeFailure = $_
                 try {
-                    [void]$pluginStream.Seek($pluginPatchOffset,[IO.SeekOrigin]::Begin)
-                    $pluginStream.Write($previousPluginBytes,0,$previousPluginBytes.Length)
+                    [void]$pluginStream.Seek(0,[IO.SeekOrigin]::Begin)
+                    $pluginStream.SetLength(0)
+                    $pluginStream.Write($pluginBefore,0,$pluginBefore.Length)
                     $pluginStream.Flush($true)
                     if ((Get-BytesHash (Read-LockedBytes $pluginStream)) -ne $pluginVerified.Hash) {
-                        throw '自动恢复 USG 插件操作前字节后的校验失败。'
+                        throw '自动恢复 USG 插件原文件后的校验失败。'
                     }
                 } catch {
                     throw ('USG 插件修改和自动恢复均未完成，请使用已验证的原版备份恢复：' +
@@ -657,7 +703,9 @@ function Invoke-EnspRepair {
         PluginBackup=$pluginBackupPath
         PluginBeforeSHA256=if ($includeUsg) { $pluginVerified.Hash } else { $null }
         PluginAfterSHA256=if ($pluginFinal) { $pluginFinal.Hash } else { $null }
-        PluginChangedBytes=if ($pluginNeedsChange) { $pluginPatchedBytes.Length } else { 0 }
+        PluginChangedBytes=if ($pluginNeedsChange) {
+            $pluginPatchedBytes.Length + $pluginRelocationPatchedBytes.Length
+        } else { 0 }
     }
     $recordPath = Join-Path $packageRoot ('repair-' + $Mode + '-' +
         (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8) + '.json')
